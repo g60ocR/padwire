@@ -11,6 +11,7 @@ not been verified on real hardware.
 
 * [Why USB/IP and not a virtual HID device](#why-usbip-and-not-a-virtual-hid-device)
 * [Code layout](#code-layout)
+* [Choosing between devices](#choosing-between-devices)
 * [Gotchas](#gotchas)
 * [Interrupt IN prefetching](#interrupt-in-prefetching)
 * [How the toggle chord works](#how-the-toggle-chord-works)
@@ -72,6 +73,22 @@ regardless.
 `libc` is the only third-party dependency in the whole workspace. That is
 deliberate: it makes a fully static musl build a non-event, which matters on
 SteamOS where an OS update replaces the root filesystem.
+
+## Choosing between devices
+
+With `stop_after_first` the host keeps one device attached, and the order of a
+server's `devices` list decides which. While anything but the first choice is
+attached, `Daemon::upgrade` asks that exporter for its device list every
+`poll_interval` and swaps if something listed earlier has appeared.
+
+* **It detaches before it attaches**, so the new controller does not come up as
+  player two next to the one it replaces.
+* **A takeover that fails is not repeated** until the device is replugged.
+  Otherwise each poll would interrupt the controller that does work.
+* **It only compares devices from the same exporter.** Between exporters it is
+  still first come, first served.
+* **One wildcard is one rank**, so `28de:*` expresses no preference and never
+  swaps.
 
 ## Gotchas
 
@@ -225,10 +242,16 @@ hardware. The toggle's wire behaviour (a suspended device leaves
 `OP_REP_DEVLIST` and is refused by name) runs against a real bus in the
 protocol tests.
 
+**The puck through a real Deck** (SteamOS 3.9.8, kernel 7.2), plugged into a USB
+hub and forwarded over a tailnet: the host picks it up within seconds with all
+seven interfaces, and a controller linked to it registers with the host's
+`hid-steam`.
+
 **Gyro, trackpads and haptics** work through the forward: Steam on the host
 exposes and uses all three.
 
-**Not yet verified:** input latency measured rather than inferred from
+**Not yet verified:** the switch from the Deck's own controls to the puck on
+hardware (the decision is covered by unit tests); input latency measured rather than inferred from
 round-trip time; the chord's button bit positions with someone holding the
 buttons; and the udev rule surviving an actual SteamOS update.
 

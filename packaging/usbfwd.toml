@@ -23,6 +23,11 @@ port    = 3240
 # suspended device simply leaves the exporter's device list, so nothing on this
 # side needs configuring for it: the loop below waits for it exactly as it
 # waits for a controller that is not plugged in.
+#
+# The order is a preference. With stop_after_first, a device listed earlier
+# replaces one listed later as soon as it is plugged in, so keep the puck ahead
+# of the Deck's own controls:
+#   devices = ["28de:1304", "28de:1305", "28de:1302", "28de:1205"]
 devices = ["28de:1304", "28de:1305"]
 auto_attach = true
 
@@ -40,4 +45,4 @@ mdns = false        # LAN convenience only; cannot work over Tailscale
 # connect_timeout  = 3
 # usbip            = "usbip"
 # modprobe         = true  # load vhci-hcd at startup
-# stop_after_first = true  # one controller is almost always what you want
+# stop_after_first = true  # one controller at a time, the preferred one

@@ -13,7 +13,7 @@ mod config;
 mod toml;
 mod vhci;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -56,7 +56,11 @@ ENVIRONMENT:
 /// a few hundred milliseconds on loopback, but well over a second across a
 /// tailnet to another city. Three seconds was measured against 127.0.0.1 and
 /// is not generous anywhere else.
+#[cfg(not(test))]
 const PORT_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The tests wait for a port that never comes.
+#[cfg(test)]
+const PORT_SETTLE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -221,6 +225,9 @@ struct Tracked {
     host: String,
     busid: String,
     port: u32,
+    /// Position in the server's `devices` list; lower is preferred. `None`
+    /// for an adopted attachment, whose ids are not on record.
+    rank: Option<usize>,
 }
 
 struct Backoff {
@@ -234,6 +241,10 @@ struct Daemon {
     cfg: Config,
     attached: Vec<Tracked>,
     backoff: HashMap<String, Backoff>,
+    /// Server name and bus id of devices that failed to take over from a
+    /// working one. Not tried again as a replacement until they are replugged,
+    /// or every poll would interrupt the controller that does work.
+    passed_over: HashSet<(String, String)>,
 }
 
 impl Daemon {
@@ -242,6 +253,7 @@ impl Daemon {
             cfg,
             attached: Vec::new(),
             backoff: HashMap::new(),
+            passed_over: HashSet::new(),
         }
     }
 
@@ -271,6 +283,7 @@ impl Daemon {
                 host: r.host,
                 busid: r.busid,
                 port: r.port,
+                rank: None,
             });
         }
 
@@ -292,11 +305,12 @@ impl Daemon {
                 host: "unknown".into(),
                 busid: format!("vhci:{port}"),
                 port,
+                rank: None,
             });
         }
     }
 
-    /// True when there is nothing left to do this tick.
+    /// True when no further device should be attached alongside what is there.
     fn satisfied(&self) -> bool {
         self.cfg.attach.stop_after_first && !self.attached.is_empty()
     }
@@ -304,6 +318,7 @@ impl Daemon {
     fn tick(&mut self) {
         self.prune();
         if self.satisfied() {
+            self.upgrade();
             return;
         }
         for server in self.endpoints() {
@@ -383,6 +398,129 @@ impl Daemon {
         }
     }
 
+    /// Replace the attached device if its server now offers one listed earlier
+    /// in `devices`.
+    ///
+    /// Without this, `stop_after_first` means first come, first served: a Deck
+    /// whose own controls are already forwarded would never give way to the
+    /// puck plugged into it afterwards.
+    fn upgrade(&mut self) {
+        // More than one attachment means somebody attached things by hand;
+        // guessing which of them to replace is not this daemon's business.
+        let [current] = self.attached.as_slice() else {
+            return;
+        };
+        let current = current.clone();
+        if current.rank == Some(0) {
+            return;
+        }
+        let Some(server) = self
+            .cfg
+            .servers
+            .iter()
+            .find(|s| s.name == current.server && s.auto_attach && s.devices.patterns().len() > 1)
+            .cloned()
+        else {
+            return;
+        };
+        let devices =
+            match client::devlist(&server.host, server.port, self.cfg.attach.connect_timeout) {
+                Ok(d) => d,
+                Err(e) => {
+                    // Not a reason to back off: if the link is really gone the
+                    // port drops too, and the reattach should not start late.
+                    debug!("{}: cannot check for a better device: {e}", server.name);
+                    return;
+                }
+            };
+        self.forget_unplugged(&server, &devices);
+
+        // An exporter keeps listing a device while it is imported, which is
+        // what gives an adopted attachment its rank.
+        let Some(rank) = current.rank.or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.busid == current.busid)
+                .and_then(|d| server.devices.rank(d.id_vendor, d.id_product))
+        }) else {
+            return;
+        };
+        self.attached[0].rank = Some(rank);
+
+        let Some((better, dev)) = self.preferred(&server, &devices) else {
+            return;
+        };
+        if better >= rank || self.is_passed_over(&server, dev) {
+            return;
+        }
+
+        info!(
+            "{} is preferred over {}; switching to it",
+            client::describe(dev),
+            current.busid
+        );
+        // Detach first, not after: with both attached for a moment the new
+        // controller could come up as player two and stay there.
+        if let Err(e) = vhci::detach(&self.cfg.attach.usbip, current.port) {
+            warn!("could not detach port {}: {e}", current.port);
+            self.passed_over
+                .insert((server.name.clone(), dev.busid.clone()));
+            return;
+        }
+        self.attached.clear();
+        // Detaching is asynchronous. The attach below finds its port by
+        // comparing before and after, which only works once this one is free.
+        let deadline = Instant::now() + PORT_SETTLE_TIMEOUT;
+        while vhci::occupied_ports()
+            .unwrap_or_default()
+            .contains(&current.port)
+        {
+            if Instant::now() >= deadline {
+                warn!("vhci port {} is slow to free up", current.port);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !self.attach(&server, dev) {
+            warn!(
+                "{} could not take over; going back to what worked until it is replugged",
+                dev.busid
+            );
+            self.passed_over
+                .insert((server.name.clone(), dev.busid.clone()));
+        }
+    }
+
+    /// The device to attach next, with its rank: earliest in `devices` wins,
+    /// then bus order. One that failed to take over earlier is a last resort.
+    fn preferred<'a>(
+        &self,
+        server: &Server,
+        devices: &'a [UsbDevice],
+    ) -> Option<(usize, &'a UsbDevice)> {
+        devices
+            .iter()
+            .filter(|d| {
+                !self
+                    .attached
+                    .iter()
+                    .any(|t| t.server == server.name && t.busid == d.busid)
+            })
+            .filter_map(|d| Some((server.devices.rank(d.id_vendor, d.id_product)?, d)))
+            .min_by_key(|(rank, d)| (self.is_passed_over(server, d), *rank))
+    }
+
+    fn is_passed_over(&self, server: &Server, dev: &UsbDevice) -> bool {
+        self.passed_over
+            .contains(&(server.name.clone(), dev.busid.clone()))
+    }
+
+    /// A device that left the list has been unplugged, so it gets a new chance.
+    fn forget_unplugged(&mut self, server: &Server, devices: &[UsbDevice]) {
+        self.passed_over
+            .retain(|(s, busid)| *s != server.name || devices.iter().any(|d| d.busid == *busid));
+    }
+
     /// Returns true if something was attached.
     fn try_server(&mut self, server: &Server) -> bool {
         if let Some(b) = self.backoff.get(&server.name) {
@@ -401,14 +539,9 @@ impl Daemon {
             };
         self.clear_failure(server);
 
-        let candidate = devices.iter().find(|d| {
-            server.devices.matches(d.id_vendor, d.id_product)
-                && !self
-                    .attached
-                    .iter()
-                    .any(|t| t.server == server.name && t.busid == d.busid)
-        });
-        let Some(dev) = candidate else {
+        self.forget_unplugged(server, &devices);
+
+        let Some((_, dev)) = self.preferred(server, &devices) else {
             debug!(
                 "{}: nothing matching {} among {} device(s)",
                 server.name,
@@ -473,7 +606,10 @@ impl Daemon {
             host: server.host.clone(),
             busid: dev.busid.clone(),
             port,
+            rank: server.devices.rank(dev.id_vendor, dev.id_product),
         });
+        self.passed_over
+            .remove(&(server.name.clone(), dev.busid.clone()));
         true
     }
 
@@ -709,7 +845,117 @@ mod tests {
             host: "deck.example".into(),
             busid: "3-12".into(),
             port,
+            rank: Some(0),
         }
+    }
+
+    fn device(busid: &str, id_product: u16) -> UsbDevice {
+        UsbDevice {
+            busid: busid.into(),
+            id_vendor: 0x28de,
+            id_product,
+            ..Default::default()
+        }
+    }
+
+    /// A server preferring the puck to the Deck's own controls, answering
+    /// device-list requests with `devices` for as long as the test runs.
+    fn deck_offering(devices: Vec<UsbDevice>) -> Server {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut req = [0u8; 8];
+                s.read_exact(&mut req).unwrap();
+                s.write_all(&usbip_proto::op::encode_devlist_reply(&devices))
+                    .unwrap();
+            }
+        });
+        Server {
+            host: "127.0.0.1".into(),
+            port,
+            devices: "28de:1304,28de:1205".parse().unwrap(),
+            ..server("deck")
+        }
+    }
+
+    /// A daemon with the Deck's own controls (3-3) attached. The port number
+    /// is one vhci cannot have, so nothing on this machine is touched.
+    fn daemon_on_deck_controls(server: Server, usbip: &str) -> Daemon {
+        let mut d = daemon();
+        d.cfg.servers = vec![server];
+        d.cfg.attach.usbip = usbip.into();
+        d.attached.push(Tracked {
+            busid: "3-3".into(),
+            rank: Some(1),
+            ..tracked(4095)
+        });
+        d
+    }
+
+    #[test]
+    fn the_order_of_the_devices_list_decides_not_the_bus() {
+        let d = daemon();
+        let s = Server {
+            devices: "28de:1304,28de:1205".parse().unwrap(),
+            ..server("deck")
+        };
+        let offered = [device("1-1", 0x1205), device("3-3", 0x1304)];
+        assert_eq!(d.preferred(&s, &offered).unwrap().1.busid, "3-3");
+        // A wildcard states no preference, so bus order still applies.
+        let s = server("deck");
+        assert_eq!(d.preferred(&s, &offered).unwrap().1.busid, "1-1");
+    }
+
+    #[test]
+    fn a_puck_takes_over_from_the_decks_own_controls() {
+        let s = deck_offering(vec![device("1-1.2", 0x1304), device("3-3", 0x1205)]);
+        // `true` accepts the detach and the attach, but no port ever appears,
+        // which is also how a failed takeover looks.
+        let mut d = daemon_on_deck_controls(s.clone(), "true");
+        d.upgrade();
+        assert!(d.attached.is_empty(), "the Deck's controls were let go");
+
+        // Having failed, the puck must not cost the Deck's controls again...
+        let puck = device("1-1.2", 0x1304);
+        let deck = device("3-3", 0x1205);
+        assert!(d.is_passed_over(&s, &puck));
+        let offered = [puck.clone(), deck.clone()];
+        assert_eq!(d.preferred(&s, &offered).unwrap().1.busid, "3-3");
+        // ...but is still better than nothing, and replugging clears it.
+        assert_eq!(d.preferred(&s, &[puck]).unwrap().1.busid, "1-1.2");
+        d.forget_unplugged(&s, &[deck]);
+        assert_eq!(d.preferred(&s, &offered).unwrap().1.busid, "1-1.2");
+    }
+
+    #[test]
+    fn an_attachment_stays_when_nothing_better_is_on_offer() {
+        let s = deck_offering(vec![device("3-3", 0x1205), device("3-4", 0x1205)]);
+        let mut d = daemon_on_deck_controls(s, "true");
+        d.attached[0].rank = None; // adopted after a restart
+        d.upgrade();
+        assert_eq!(d.attached.len(), 1);
+        assert_eq!(d.attached[0].rank, Some(1), "learned from the exporter");
+    }
+
+    #[test]
+    fn a_detach_that_fails_keeps_the_attachment() {
+        let s = deck_offering(vec![device("1-1.2", 0x1304), device("3-3", 0x1205)]);
+        let mut d = daemon_on_deck_controls(s, "false");
+        d.upgrade();
+        assert_eq!(d.attached.len(), 1, "the port is still in use");
+        assert_eq!(d.attached[0].busid, "3-3");
+    }
+
+    #[test]
+    fn an_unreachable_exporter_does_not_delay_the_reattach() {
+        let mut s = deck_offering(vec![]);
+        s.port = 1; // nothing listens there
+        let mut d = daemon_on_deck_controls(s, "true");
+        d.upgrade();
+        assert_eq!(d.attached.len(), 1);
+        assert!(d.backoff.is_empty());
     }
 
     #[test]

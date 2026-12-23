@@ -87,7 +87,13 @@ impl DeviceFilter {
     /// An empty filter matches nothing, so `--allow ''` cannot accidentally
     /// widen the export list to the whole bus.
     pub fn matches(&self, vid: u16, pid: u16) -> bool {
-        self.patterns.iter().any(|p| p.matches(vid, pid))
+        self.rank(vid, pid).is_some()
+    }
+
+    /// Position of the first pattern that matches, so a list can double as an
+    /// order of preference: lower is better, `None` is not allowed at all.
+    pub fn rank(&self, vid: u16, pid: u16) -> Option<usize> {
+        self.patterns.iter().position(|p| p.matches(vid, pid))
     }
 
     pub fn patterns(&self) -> &[Pattern] {
@@ -124,6 +130,17 @@ impl fmt::Display for DeviceFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_follows_the_order_of_the_list() {
+        let f: DeviceFilter = "28de:1304,28de:1205".parse().unwrap();
+        assert_eq!(f.rank(0x28de, 0x1304), Some(0));
+        assert_eq!(f.rank(0x28de, 0x1205), Some(1));
+        assert_eq!(f.rank(0x28de, 0x1302), None);
+        // One wildcard is one rank: it expresses no preference.
+        let f = DeviceFilter::default();
+        assert_eq!(f.rank(0x28de, 0x1304), f.rank(0x28de, 0x1205));
+    }
 
     #[test]
     fn default_is_valve_only() {

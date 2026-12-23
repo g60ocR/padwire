@@ -63,9 +63,10 @@ pub struct Attach {
     /// The `usbip` binary used to hand the socket to `vhci-hcd`.
     pub usbip: String,
     pub modprobe: bool,
-    /// Stop after one device is attached. A second controller on the host is
-    /// rarely what anyone wants, and the Deck's own controls should not be
-    /// swept up by a wildcard.
+    /// Keep to one attached device. A second controller on the host is rarely
+    /// what anyone wants, and the Deck's own controls should not be swept up
+    /// by a wildcard. A device listed earlier in its server's `devices` still
+    /// replaces one listed later.
     pub stop_after_first: bool,
 }
 

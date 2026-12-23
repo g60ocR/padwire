@@ -188,8 +188,25 @@ sudo ./install-deck.sh --deck-controls    # forwards 28de:1205 with an L4+R4 cho
 ```
 
 Hold the chord (for a second by default) and the Deck takes its controls back;
-hold it again and the host gets them back. Add `28de:1205` to the host's
-`devices` list and the reattach is automatic.
+hold it again and the host gets them back. Add `28de:1205` to the end of the
+host's `devices` list and the reattach is automatic.
+
+### Together with a puck
+
+`devices` is in order of preference, so with the puck listed first the host uses
+it whenever it is plugged into the Deck, and the Deck's own controls otherwise:
+
+```toml
+devices = ["28de:1304", "28de:1305", "28de:1302", "28de:1205"]
+```
+
+Plug the puck in while the Deck's controls are forwarded and the host switches
+to it within a few seconds; the Deck gets its own controls back. Unplug it and
+the host returns to the Deck's controls, if they are on offer. It is the puck
+being plugged in that counts, not whether a controller is switched on.
+
+The controller has to be connected to the puck. One that is connected to the
+Deck over Bluetooth is not a USB device and is not forwarded.
 
 Before relying on it, confirm the chord against your hardware:
 
