@@ -120,17 +120,28 @@ attached, `Daemon::upgrade` asks that exporter for its device list every
 `--prefetch` (a checkbox in the Android app). Without it the exporter only
 submits a URB when a `USBIP_CMD_SUBMIT` arrives, so for a whole round trip no
 URB is queued on the controller at all. The next submit collects whatever the
-controller has been holding, and the other reports from that window are lost.
-Measured with a puck on a Deck 9 ms away: it reports every 4 ms, about one in
-three gets through, and they arrive 10.6 ms apart however far the controller's
-own clock moved between them. So the exporter is not waiting for a fresh one.
+controller has been holding, and reports are lost. A puck read more slowly than
+it produces reports stays about 80 ms behind, apparently because it queues them.
 
 With it, `prefetch.rs` keeps an internal URB queued on every interrupt IN
 endpoint and holds the newest report of each kind. A client submit is answered
 with a held report straight away, or registered and answered by the next one to
 land. The rate is still one report per round trip — `usbhid` keeps exactly one
 URB in flight and only resubmits on completion — so the point is a younger
-report, not more of them. How much younger has not been measured end to end.
+report, not more of them.
+
+Measured with a puck on a Deck 9 ms away, reporting every 4 ms, comparing
+arrival times with the controller's own timestamps over six alternating
+segments:
+
+| | Mean age, relative to the freshest reports | Time between reports |
+|---|---|---|
+| Without `--prefetch` | 83 ms | 10.6 ms |
+| With `--prefetch` | 3 ms | 9.8 ms |
+
+The one-way network delay comes on top of both. The controller's timestamp
+stands still for about a second after each attach, until Steam turns the motion
+sensors on, so leave those reports out when repeating this.
 
 Details that matter:
 

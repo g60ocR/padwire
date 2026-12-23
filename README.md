@@ -164,13 +164,13 @@ sudo loginctl enable-linger "$USER"
 Build and install the APK (see [`android/README.md`](android/README.md)), then
 plug the controller in. The app launches on its own and gets USB permission
 from the plug-in itself, so that is the whole interaction.
-**Low-latency prefetch** is worth trying if input feels late.
+Tick **Low-latency prefetch** for fresher input.
 
 ## Options worth knowing
 
 | Option | What it does |
 |---|---|
-| `--prefetch` | Keeps a request queued on the controller at all times, so the host is answered with the newest input rather than with what the controller was still holding. Worth trying over a real network. A tap shorter than a network round trip can be missed. Off by default; a checkbox in the Android app. |
+| `--prefetch` | Keeps a request queued on the controller at all times, so the host is answered with the newest input rather than with what the controller was still holding. Recommended over a real network: with a puck on a Deck 9 ms away, input arrived about 80 ms fresher. A tap shorter than a network round trip can be missed. Off by default; a checkbox in the Android app. |
 | `--allow <vid:pid,…>` | Which devices to export. The server defaults to every Valve device (`28de:*`); the Deck installer narrows that to the controller, puck and receiver. |
 | `--toggle-chord <buttons>` | A button chord that hands a forwarded device back and forth. See below. |
 | `--bind <addr>` | Where to listen. Defaults to the Tailscale address, waiting for Tailscale to come up; see [Network](#network) for running without it. |
@@ -285,7 +285,7 @@ if you need one, use Tailscale or another VPN, which does it better.
     printf '[connection]\nwifi.powersave = 2\n' |
         sudo tee /etc/NetworkManager/conf.d/wifi-powersave-off.conf
     ```
-* **Prefer 5 GHz**, or a cable for the host, and try `--prefetch`.
+* **Prefer 5 GHz**, or a cable for the host, and use `--prefetch`.
 
 ## Troubleshooting
 
