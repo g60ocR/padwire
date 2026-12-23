@@ -173,8 +173,8 @@ pub struct Config {
     pub name: Option<String>,
     /// Keep an interrupt IN URB queued on the device at all times, so a
     /// client's submit can be answered from input captured before it arrived.
-    /// Halves how old a report is by the time it lands, at the cost of
-    /// answering with state the client did not explicitly ask for. See
+    /// Makes the report that lands a fresher one, at the cost of answering
+    /// with state the client did not explicitly ask for. See
     /// [`crate::prefetch`].
     pub prefetch: bool,
     /// Button chord that suspends and resumes a forward, or `None` to leave

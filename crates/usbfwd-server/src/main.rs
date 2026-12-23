@@ -39,11 +39,11 @@ OPTIONS:
                          useless over Tailscale, which does not carry multicast.
     --name <NAME>        mDNS instance name [default: the hostname]
     --prefetch           Keep an interrupt IN URB queued on the device, so a
-                         client's submit is answered from input captured
-                         before it arrived. Roughly halves how old a report is
-                         by the time it lands, which is worth having on a link
-                         with a round trip above a few milliseconds. Changes
-                         what a submit means, so it is off by default.
+                         client's submit is answered with the newest input
+                         captured before it arrived. Meant for links with a
+                         round trip above a few milliseconds. A tap shorter
+                         than the round trip can be missed. Changes what a
+                         submit means, so it is off by default.
     --toggle-chord <SPEC>
                          Button chord that suspends the forward and hands the
                          device back to this machine, and that resumes it

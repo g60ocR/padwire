@@ -119,24 +119,32 @@ attached, `Daemon::upgrade` asks that exporter for its device list every
 
 `--prefetch` (a checkbox in the Android app). Without it the exporter only
 submits a URB when a `USBIP_CMD_SUBMIT` arrives, so for a whole round trip no
-URB is queued on the controller at all, and every report it produces in that
-window is dropped by the exporting kernel.
+URB is queued on the controller at all. The next submit collects whatever the
+controller has been holding, and the other reports from that window are lost.
+Measured with a puck on a Deck 9 ms away: it reports every 4 ms, about one in
+three gets through, and they arrive 10.6 ms apart however far the controller's
+own clock moved between them. So the exporter is not waiting for a fresh one.
 
 With it, `prefetch.rs` keeps an internal URB queued on every interrupt IN
-endpoint and buffers up to four completed reports. A client submit is answered
-from the buffer straight away, or registered and answered by the next report to
+endpoint and holds the newest report of each kind. A client submit is answered
+with a held report straight away, or registered and answered by the next one to
 land. The rate is still one report per round trip — `usbhid` keeps exactly one
-URB in flight and only resubmits on completion — but each report is younger
-when it arrives.
+URB in flight and only resubmits on completion — so the point is a younger
+report, not more of them. How much younger has not been measured end to end.
 
 Details that matter:
 
 * **Internal seqnums start at `0x8000_0000`**, so the reaper can tell an
   internal completion from one the client is waiting on.
-* **The buffer is four deep, and on overflow the oldest goes.** Not one: a
-  quick tap is a press and a release inside one round trip, and keeping only
-  the newest would swallow the press.
-* **A URB stays queued even with the buffer full.** An earlier version stopped
+* **The newest report wins.** This used to be a four-deep first-in-first-out
+  buffer, meant to keep a press and release that both fall inside one round
+  trip. But a controller that reports faster than the round trip keeps such a
+  buffer full, so every answer was three to four reports old. The cost of the
+  change is that a tap shorter than a round trip can be missed, as it can
+  without prefetching.
+* **Per kind of report**, by report id, or by the type byte on the Deck.
+  Otherwise a stick update would push out a battery or wireless-status report.
+* **A URB stays queued even with reports waiting.** An earlier version stopped
   arming at four, and nothing re-armed it afterwards, so a streaming controller
   froze the forward within one round trip. A client submit also re-arms an
   endpoint left idle by a refused submit, for the same reason.

@@ -2,17 +2,18 @@
 //!
 //! Without this, the exporter only submits a URB when a `USBIP_CMD_SUBMIT`
 //! arrives, so for a whole round trip *no URB is queued on the controller at
-//! all* and every report it generates in that window is dropped by the
-//! exporting kernel. A button press therefore waits, on average, half a round
-//! trip for the next submit to show up and another half to travel back.
+//! all*. What the next submit then collects is whatever the controller has been
+//! holding since, and everything else it generated is lost.
 //!
-//! With a URB always queued, the press is captured the moment it happens and
-//! leaves on the next submit. The rate is still capped at one report per round
-//! trip — `usbhid` keeps exactly one URB in flight and only resubmits on
-//! completion, which no amount of work on this side can change — but each
-//! report is about half as old by the time it lands. Measured against a tablet
-//! two cities away: ~28 ms round trip, 36 reports/second either way, but the
-//! report handed over is ~14 ms old instead of ~28 ms.
+//! With a URB always queued, every report is captured as it happens and the
+//! newest one leaves on the next submit. The rate is still capped at one report
+//! per round trip — `usbhid` keeps exactly one URB in flight and only resubmits
+//! on completion, which no amount of work on this side can change — so what
+//! this improves is how old a report is, not how many arrive.
+//!
+//! The newest, not the next in line: a puck reports every 4 ms, so over a 10 ms
+//! round trip a first-in-first-out buffer is always full and every answer is
+//! the length of the buffer behind.
 //!
 //! This is a deliberate change of meaning, which is why it is behind a flag.
 //! Faithful forwarding submits what the client asked for, when it asked.
@@ -33,15 +34,24 @@ use usbip_proto::pdu::Direction;
 /// rate.
 const INTERNAL_BASE: u32 = 0x8000_0000;
 
-/// How many captured reports to hold per endpoint before dropping.
-///
-/// Not 1: two reports can easily arrive within one round trip — a quick tap is
-/// a press and a release — and keeping only the newest would swallow the press
-/// entirely, turning a real input into nothing. Not large either: anything
-/// still queued is latency, so on overflow the *oldest* goes, which bounds how
-/// far behind the controller's true state a reply can be while still letting
-/// brief edges through.
+/// How many captured reports to hold per endpoint, each of a different
+/// [`kind`]. A device has only a few, so this is a bound rather than a tuning
+/// knob; on overflow the oldest goes.
 const DEPTH: usize = 4;
+
+/// What sort of report this is, so that a newer one only replaces an older one
+/// saying the same thing. A stick update must not push out the message that the
+/// controller connected.
+///
+/// The first byte is the report id on a puck or a 2026 controller. The Deck
+/// uses no report ids; its reports start `01 00` with the type after that.
+fn kind(report: &[u8]) -> Option<(u8, u8)> {
+    match report {
+        [] => None,
+        [0x01, 0x00, ty, ..] => Some((0x01, *ty)),
+        [id, ..] => Some((*id, 0)),
+    }
+}
 
 /// Give up on an endpoint after this many consecutive failed prefetches and
 /// fall back to pass-through, rather than spinning on a device that is
@@ -65,6 +75,7 @@ struct Endpoint {
     max_packet: usize,
     /// Seqnum of the internal URB in flight, if any.
     in_flight: Option<u32>,
+    /// The newest report of each kind, longest-waiting kind first.
     captured: VecDeque<Vec<u8>>,
     /// A client submit that arrived with nothing captured.
     waiting: Option<Waiter>,
@@ -243,12 +254,7 @@ impl Prefetch {
                         d.truncate(w.max_len);
                         reply = Some((w.seqnum, 0, d));
                     }
-                    None => {
-                        if ep.captured.len() == DEPTH {
-                            ep.captured.pop_front();
-                        }
-                        ep.captured.push_back(data);
-                    }
+                    None => ep.capture(data),
                 }
             }
         }
@@ -289,15 +295,32 @@ impl Prefetch {
     }
 }
 
+impl Endpoint {
+    /// Hold a report until the client asks. It takes the place of an older one
+    /// of its kind rather than joining the back, so two kinds that both stream
+    /// take turns instead of one starving the other.
+    fn capture(&mut self, data: Vec<u8>) {
+        let same = |held: &&mut Vec<u8>| kind(held) == kind(&data);
+        if let Some(held) = self.captured.iter_mut().find(same) {
+            *held = data;
+            return;
+        }
+        if self.captured.len() == DEPTH {
+            self.captured.pop_front();
+        }
+        self.captured.push_back(data);
+    }
+}
+
 impl Inner {
     fn arm_one(&mut self, address: u8, dev: &dyn UsbBackend) {
         let seqnum = self.next_seqnum;
         let Some(ep) = self.eps.get_mut(&address) else {
             return;
         };
-        // Armed even with the buffer full: a full buffer drops its oldest
-        // report when the next one lands. Refusing here instead would leave
-        // nothing in flight, and nothing would ever arm it again.
+        // Armed even with reports waiting: a newer one replaces them. Refusing
+        // here instead would leave nothing in flight, and nothing would ever
+        // arm it again.
         if ep.disabled || ep.in_flight.is_some() {
             return;
         }
@@ -412,27 +435,63 @@ mod tests {
     }
 
     #[test]
-    fn a_full_buffer_keeps_capturing_and_drops_the_oldest() {
-        // A streaming controller easily produces more reports in one round
-        // trip than the buffer holds. This used to stop arming at DEPTH, so
-        // once the client drained the buffer its next submit waited forever.
+    fn a_streaming_controller_is_answered_with_its_newest_report() {
+        // A puck produces several reports per round trip. This used to answer
+        // with the oldest of four, which kept the host that far behind; and
+        // before that it stopped capturing at four and froze.
         let dev = Fake::default();
         let p = Prefetch::new(&dev, true);
         p.arm(&dev);
         for i in 0..6u8 {
-            p.deliver(dev.last(), 0, vec![i], &dev);
+            p.deliver(dev.last(), 0, vec![0x42, i], &dev);
         }
-        assert!(
-            in_flight(&p).is_some(),
-            "still capturing with the buffer full"
-        );
+        assert!(in_flight(&p).is_some(), "still capturing");
 
-        for want in 2..6u8 {
-            assert_eq!(p.take(&dev, 0x81, want as u32, 64), Take::Ready(vec![want]));
+        assert_eq!(p.take(&dev, 0x81, 1, 64), Take::Ready(vec![0x42, 5]));
+        // The older ones are gone, so the next answer waits for a new report.
+        assert_eq!(p.take(&dev, 0x81, 2, 64), Take::Waiting);
+        let d = p.deliver(dev.last(), 0, vec![0x42, 6], &dev);
+        assert_eq!(d.reply, Some((2, 0, vec![0x42, 6])));
+    }
+
+    #[test]
+    fn a_rare_report_is_not_lost_among_streaming_ones() {
+        let dev = Fake::default();
+        let p = Prefetch::new(&dev, true);
+        p.arm(&dev);
+        // State, then a wireless-status report, then more state.
+        for r in [[0x42, 0], [0x79, 1], [0x42, 2], [0x42, 3]] {
+            p.deliver(dev.last(), 0, r.to_vec(), &dev);
         }
-        assert_eq!(p.take(&dev, 0x81, 10, 64), Take::Waiting);
-        let d = p.deliver(dev.last(), 0, vec![6], &dev);
-        assert_eq!(d.reply, Some((10, 0, vec![6])));
+        assert_eq!(p.take(&dev, 0x81, 1, 64), Take::Ready(vec![0x42, 3]));
+        // State keeps streaming, but does not get ahead of what has waited.
+        p.deliver(dev.last(), 0, vec![0x42, 4], &dev);
+        assert_eq!(p.take(&dev, 0x81, 2, 64), Take::Ready(vec![0x79, 1]));
+        assert_eq!(p.take(&dev, 0x81, 3, 64), Take::Ready(vec![0x42, 4]));
+    }
+
+    #[test]
+    fn many_kinds_stay_bounded_and_drop_the_oldest() {
+        let dev = Fake::default();
+        let p = Prefetch::new(&dev, true);
+        p.arm(&dev);
+        for id in 1..=DEPTH as u8 + 1 {
+            p.deliver(dev.last(), 0, vec![id, 9], &dev);
+        }
+        for id in 2..=DEPTH as u8 + 1 {
+            assert_eq!(p.take(&dev, 0x81, 1, 64), Take::Ready(vec![id, 9]));
+        }
+        assert_eq!(p.take(&dev, 0x81, 2, 64), Take::Waiting);
+    }
+
+    #[test]
+    fn kinds_follow_the_report_id_or_the_decks_own_header() {
+        assert_eq!(kind(&[0x42, 1, 2]), kind(&[0x42, 7, 8]));
+        assert_ne!(kind(&[0x42, 1]), kind(&[0x43, 1]));
+        // Every Deck report starts 01 00, so the type byte has to count.
+        assert_eq!(kind(&[1, 0, 9, 60, 1]), kind(&[1, 0, 9, 60, 2]));
+        assert_ne!(kind(&[1, 0, 9, 60]), kind(&[1, 0, 4, 60]));
+        assert_eq!(kind(&[]), None);
     }
 
     #[test]
